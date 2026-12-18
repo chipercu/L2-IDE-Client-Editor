@@ -1,0 +1,11 @@
+.local/
+.idea/
+*.iml
+.gradle/
+build/
+out/
+*.utx
+*.usx
+*.ukx
+*.unr
+*.u
