@@ -24,11 +24,18 @@ public final class ExportAction extends DumbAwareAction {
     @Override public void actionPerformed(@NotNull AnActionEvent event) {
         Project project = event.getProject();
         if (project == null) return;
+        showForm(project, null);
+    }
+
+    static void showForm(Project project, AssetBrowser.Selection selected) {
         var prefs = PropertiesComponent.getInstance(project);
         var dialog = new Form(project, prefs);
+        if (selected != null) dialog.select(selected);
         if (!dialog.showAndGet()) return;
         Path input = dialog.input(), output = dialog.output();
         var kinds = dialog.kinds();
+        var format = Exporter.Format.values()[dialog.format.getSelectedIndex()];
+        prefs.setValue("l2.export.format", format.name());
         String filter = dialog.filter.getText().trim();
         prefs.setValue("l2.export.source", input.toString());
         prefs.setValue("l2.export.destination", output.toString());
@@ -40,7 +47,7 @@ public final class ExportAction extends DumbAwareAction {
             @Override public void run(@NotNull ProgressIndicator indicator) {
                 indicator.setIndeterminate(true);
                 try {
-                    result = Exporter.run(input, output, kinds, filter, text -> {
+                    result = Exporter.run(input, output, kinds, filter, format, text -> {
                         indicator.checkCanceled();
                         if (System.nanoTime() - lastUpdate > 80_000_000L) {
                             indicator.setText(text);
@@ -54,12 +61,15 @@ public final class ExportAction extends DumbAwareAction {
 
             @Override public void onSuccess() {
                 if (project.isDisposed()) return;
+                prefs.setValue("l2.export.last", result.folder().toString());
                 String summary = "Экспортировано объектов — " + result.exported()
                         + "\nОшибок — " + result.errors()
+                        + "\nПредупреждений о материалах — " + result.materialWarnings()
                         + "\nПропущено повреждённых ключей — " + result.skippedKeys()
                         + "\nЗаменено некорректных UV-компонентов — " + result.invalidUv()
                         + "\n\n" + result.folder().resolve("manifest.json");
-                if (result.errors() > 0 || result.skippedKeys() > 0 || result.invalidUv() > 0 || result.exported() == 0)
+                if (result.errors() > 0 || result.materialWarnings() > 0 || result.skippedKeys() > 0
+                        || result.invalidUv() > 0 || result.exported() == 0)
                     Messages.showWarningDialog(project, summary, TITLE);
                 else Messages.showInfoMessage(project, summary, TITLE);
             }
@@ -73,12 +83,18 @@ public final class ExportAction extends DumbAwareAction {
     private static final class Form extends DialogWrapper {
         final JTextField source = new JTextField(44), destination = new JTextField(44), filter = new JTextField();
         final EnumMap<Exporter.Kind,JCheckBox> options = new EnumMap<>(Exporter.Kind.class);
+        final Project project;
+        final JComboBox<String> format = new JComboBox<>(new String[]{
+                "KTX2 · RGBA8 + Zstd", "KTX2 + PNG", "PNG"});
 
         Form(Project project, PropertiesComponent prefs) {
             super(project);
+            this.project = project;
             setTitle(TITLE);
             setOKButtonText("Экспортировать");
             source.setText(prefs.getValue("l2.export.source", ""));
+            for (var value : Exporter.Format.values())
+                if (value.name().equals(prefs.getValue("l2.export.format"))) format.setSelectedIndex(value.ordinal());
             String base = project.getBasePath();
             destination.setText(prefs.getValue("l2.export.destination",
                     base == null ? "" : Path.of(base, "assets", "l2").toString()));
@@ -86,6 +102,12 @@ public final class ExportAction extends DumbAwareAction {
         }
 
         Path input() { return Path.of(source.getText().trim()); }
+        void select(AssetBrowser.Selection selection) {
+            var item = selection.item();
+            source.setText(selection.input().toString());
+            filter.setText("=" + item.name());
+            options.get(item.kind()).setSelected(true);
+        }
         Path output() { return Path.of(destination.getText().trim()); }
         EnumSet<Exporter.Kind> kinds() {
             var selected = EnumSet.noneOf(Exporter.Kind.class);
@@ -97,17 +119,29 @@ public final class ExportAction extends DumbAwareAction {
             JPanel panel = new JPanel();
             panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
             panel.add(row("Пакет или папка клиента", source, true));
+            var preview = new JButton("Просмотреть и выбрать объект…");
+            preview.addActionListener(e -> {
+                try {
+                    var item = BrowserAction.browse(project, source.getText().isBlank() ? null : input());
+                    if (item != null) select(item);
+                } catch (InvalidPathException ex) {
+                    Messages.showErrorDialog(project, "Проверьте путь к пакету", TITLE);
+                }
+            });
+            JPanel previewRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 3, 4));
+            previewRow.add(preview);
+            panel.add(previewRow);
             panel.add(row("Каталог экспорта", destination, false));
             panel.add(row("Часть имени объекта (необязательно)", filter, false));
             JPanel types = new JPanel(new GridLayout(3, 2, 12, 4));
             types.setBorder(BorderFactory.createTitledBorder("Ресурсы"));
             for (var k : Exporter.Kind.values()) {
                 String label = switch (k) {
-                    case TEXTURE -> "Текстуры · PNG";
+                    case TEXTURE -> "Текстуры";
                     case STATIC -> "Статические меши · GLB";
                     case SKIN -> "Скелетные меши · GLB";
                     case ANIMATION -> "Анимации · GLB";
-                    case MATERIAL -> "Материалы · JSON";
+                    case MATERIAL -> "Графы материалов · JSON";
                     case EFFECT -> "Эмиттеры · JSONL";
                 };
                 var button = new JCheckBox(label, true);
@@ -115,6 +149,12 @@ public final class ExportAction extends DumbAwareAction {
                 types.add(button);
             }
             panel.add(types);
+            JPanel formats = new JPanel(new BorderLayout(8, 0));
+            formats.add(new JLabel("Формат текстур"), BorderLayout.WEST);
+            formats.add(format, BorderLayout.CENTER);
+            var textures = options.get(Exporter.Kind.TEXTURE);
+            textures.addItemListener(e -> format.setEnabled(textures.isSelected()));
+            panel.add(formats);
             JPanel hint = new JPanel(new FlowLayout(FlowLayout.LEFT));
             hint.add(new JLabel("UTX, USX, UKX, U, UNR  ·  Каждый запуск создаёт новую папку."));
             panel.add(hint);

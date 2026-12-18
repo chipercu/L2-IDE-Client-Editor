@@ -5,11 +5,14 @@ import java.awt.image.BufferedImage;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
+import java.util.ArrayList;
 
 import static dev.chipercu.l2.Reader.check;
 
 final class Textures {
-    static BufferedImage read(Reader r, List<Tags.Property> tags) {
+    record Chain(int sourceFormat, List<BufferedImage> images) {}
+
+    static Chain read(Reader r, List<Tags.Property> tags) {
         int format = 0;
         String palette = "";
         for (var tag : tags) {
@@ -18,6 +21,9 @@ final class Textures {
         }
         skipShader(r);
         int levels = r.count(15);
+        check(levels > 0 && levels <= 16, "Invalid mip count");
+        List<BufferedImage> images = new ArrayList<>();
+        int[] colors = format == 0 ? palette(r, palette) : null;
         for (int i = 0; i < levels; i++) {
             r.skip(4);
             int size = r.count(1);
@@ -26,10 +32,17 @@ final class Textures {
             int width = r.i32(), height = r.i32();
             r.skip(2);
             if (size > 0) {
-                return decode(data, format, width, height, format == 0 ? palette(r, palette) : null);
+                if (!images.isEmpty()) {
+                    var previous = images.get(images.size() - 1);
+                    check((previous.getWidth() > 1 || previous.getHeight() > 1)
+                            && width == Math.max(1, previous.getWidth() / 2)
+                            && height == Math.max(1, previous.getHeight() / 2), "Invalid mip dimensions");
+                }
+                images.add(decode(data, format, width, height, colors));
             }
         }
-        throw new IllegalArgumentException("No inline mip level");
+        check(!images.isEmpty(), "No inline mip level");
+        return new Chain(format, images);
     }
 
     private static int[] palette(Reader r, String name) {

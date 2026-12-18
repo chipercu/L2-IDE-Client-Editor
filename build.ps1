@@ -9,6 +9,7 @@ $rev = 'a22fbfde4758f0e001c9ccfe62c61ab971f76e64'
 $platform = '231.9392.1'
 $central = 'https://repo.maven.apache.org/maven2'
 $urls = @{
+    'aircompressor.jar' = "$central/io/airlift/aircompressor/0.27/aircompressor-0.27.jar"
     'annotations.jar' = "$central/org/jetbrains/annotations/24.0.1/annotations-24.0.1.jar"
     'kotlin.jar' = "$central/org/jetbrains/kotlin/kotlin-stdlib/1.8.0/kotlin-stdlib-1.8.0.jar"
     'gson.jar' = "$central/com/google/code/gson/gson/2.10.1/gson-2.10.1.jar"
@@ -38,7 +39,7 @@ tar.exe -xf .local/L2io.zip -C $work
 if ($LASTEXITCODE) { throw 'Invalid L2io archive' }
 $io = "$work/L2io-$rev"
 Copy-Item "$io/LICENSE" "$work/classes/META-INF/LICENSE-L2io.txt"
-Copy-Item .local/sdk/gson.jar,.local/sdk/joml.jar $lib
+Copy-Item .local/sdk/gson.jar,.local/sdk/joml.jar,.local/sdk/aircompressor.jar $lib
 $src = (Get-ChildItem src/main/java,"$io/src/main/java" -Recurse -Filter *.java).FullName
 & $javac --release 17 -encoding UTF-8 -classpath '.local/sdk/*' -d "$work/classes" $src
 if ($LASTEXITCODE) { throw 'Compilation failed' }

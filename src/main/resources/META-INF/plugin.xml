@@ -2,11 +2,14 @@
     <id>dev.chipercu.l2.assets</id>
     <name>L2 Client Asset Exporter</name>
     <vendor>chipercu</vendor>
-    <version>0.1.0</version>
+    <version>0.3.0</version>
     <idea-version since-build="231" until-build="233.*"/>
     <depends>com.intellij.modules.platform</depends>
-    <description>Export Lineage II UE2 packages to PNG, GLB and JSON for Rust and WebGPU.</description>
+    <description>Browse Lineage II UE2 packages, preview textures, meshes and animations, and export KTX2, PNG, GLB and material graphs for Rust and WebGPU.</description>
     <actions>
+        <action id="L2.BrowseAssets" class="dev.chipercu.l2.BrowserAction" text="Browse Lineage II Assets…">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
         <action id="L2.ExportAssets" class="dev.chipercu.l2.ExportAction" text="Export Lineage II Assets…">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
         </action>

@@ -166,11 +166,19 @@ final class Glb {
         return a;
     }
 
-    void write(Path file) throws IOException {
+    private String metadata() {
         if (!animations.isEmpty()) doc.put("animations", animations);
         check(!views.isEmpty(), "Empty GLB");
         doc.put("buffers", List.of(Map.of("byteLength", bin.size())));
-        byte[] json = Exporter.JSON.toJson(doc).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return Exporter.JSON.toJson(doc);
+    }
+
+    PreviewGlb preview() {
+        return new PreviewGlb(metadata(), ByteBuffer.wrap(bin.toByteArray()));
+    }
+
+    void write(Path file) throws IOException {
+        byte[] json = metadata().getBytes(java.nio.charset.StandardCharsets.UTF_8);
         int padded = (json.length + 3) & ~3;
         try (var out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(file)))) {
             out.writeBytes("glTF");

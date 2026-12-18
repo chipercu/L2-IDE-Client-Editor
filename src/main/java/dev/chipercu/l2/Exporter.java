@@ -6,7 +6,6 @@ import acmi.l2.clientmod.io.UnrealPackage.ExportEntry;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 
-import javax.imageio.ImageIO;
 import java.io.IOException;
 import java.io.BufferedOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -17,15 +16,17 @@ import java.util.function.Consumer;
 import static dev.chipercu.l2.Reader.check;
 
 public final class Exporter {
+    enum Format { KTX2, BOTH, PNG }
     enum Kind {
-        TEXTURE("png"), STATIC("glb"), SKIN("glb"), ANIMATION("glb"), EFFECT("json"), MATERIAL("json");
+        TEXTURE("ktx2"), STATIC("glb"), SKIN("glb"), ANIMATION("glb"), EFFECT("jsonl"), MATERIAL("json");
         final String ext;
         Kind(String ext) { this.ext = ext; }
     }
     static final Gson JSON = new GsonBuilder().disableHtmlEscaping().create();
     static final Set<String> SUFFIXES = Set.of("utx", "usx", "ukx", "u", "unr");
     record Asset(String source, String name, String type, Kind kind, String path, Long offset, Integer length) {}
-    record Result(Path folder, int exported, int errors, int skippedKeys, int invalidUv) {}
+    record Result(Path folder, int exported, int errors, int skippedKeys, int invalidUv, int materialWarnings) {}
+    private final Materials materials = new Materials();
     private int skippedKeys;
     private int invalidUv;
     private final List<String> warnings = new ArrayList<>();
@@ -34,9 +35,16 @@ public final class Exporter {
     private final List<String> errors = new ArrayList<>();
 
     static boolean supported(Path file) {
+        if (file.getFileName() == null) return false;
         String s = file.getFileName().toString();
         int dot = s.lastIndexOf('.');
         return dot > 0 && SUFFIXES.contains(s.substring(dot + 1).toLowerCase(Locale.ROOT));
+    }
+
+    static boolean matches(String name, String filter) {
+        String key = name.toLowerCase(Locale.ROOT);
+        return filter.startsWith("=") ? key.equalsIgnoreCase(filter.substring(1))
+                : key.contains(filter.toLowerCase(Locale.ROOT));
     }
 
     static Kind classify(String type) {
@@ -47,12 +55,16 @@ public final class Exporter {
             case "skeletalmesh" -> Kind.SKIN;
             case "meshanimation" -> Kind.ANIMATION;
             case "shader", "combiner", "finalblend", "texpanner", "texrotator", "texscaler",
-                    "texoscillator", "constantcolor", "animatedsprite", "facingshader" -> Kind.MATERIAL;
+                    "texoscillator", "constantcolor", "animatedsprite", "facingshader", "cubemap",
+                    "texenvmap", "texoscillatortriggered", "fadecolor", "texcoordsource",
+                    "colormodifier", "l2colormodifier", "opacitymodifier", "glowmodifier",
+                    "materialswitch", "materialsequence", "bumpshader", "colormask", "terrainmaterial",
+                    "custommakedmaterial", "userdefinablematerial", "texpannertriggered" -> Kind.MATERIAL;
             default -> last.endsWith("emitter") || last.endsWith("particle") ? Kind.EFFECT : null;
         };
     }
 
-    static Result run(Path input, Path output, Set<Kind> kinds, String filter, Consumer<String> progress)
+    static Result run(Path input, Path output, Set<Kind> kinds, String filter, Format format, Consumer<String> progress)
             throws IOException {
         check(!kinds.isEmpty(), "Выберите типы ресурсов");
         List<Path> files;
@@ -77,12 +89,27 @@ public final class Exporter {
                 batch.errors.add(src + " — " + e);
             }
         }
-        try (var writer = Files.newBufferedWriter(folder.resolve("manifest.json"))) {
-            JSON.toJson(Map.of("version", 1, "meshAxes", "X,Z,Y", "unitsPerMeter", 100,
-                    "skippedKeys", batch.skippedKeys, "invalidUv", batch.invalidUv, "warnings", batch.warnings,
-                    "packages", batch.packages, "assets", batch.assets, "errors", batch.errors), writer);
+        var manifest = new LinkedHashMap<String,Object>();
+        int previous = batch.warnings.size();
+        if (kinds.contains(Kind.MATERIAL) || kinds.contains(Kind.TEXTURE)) {
+            batch.materials.write(folder, kinds, filter, format, progress, batch.assets, batch.warnings, batch.errors);
+            manifest.put("materialGraph", "materials.json");
+            manifest.put("textureFormat", format);
         }
-        return new Result(folder, batch.assets.size(), batch.errors.size(), batch.skippedKeys, batch.invalidUv);
+        manifest.put("version", 2);
+        manifest.put("meshAxes", "X,Z,Y");
+        manifest.put("unitsPerMeter", 100);
+        manifest.put("skippedKeys", batch.skippedKeys);
+        manifest.put("invalidUv", batch.invalidUv);
+        manifest.put("warnings", batch.warnings);
+        manifest.put("packages", batch.packages);
+        manifest.put("assets", batch.assets);
+        manifest.put("errors", batch.errors);
+        try (var writer = Files.newBufferedWriter(folder.resolve("manifest.json"))) {
+            JSON.toJson(manifest, writer);
+        }
+        return new Result(folder, batch.assets.size(), batch.errors.size(), batch.skippedKeys, batch.invalidUv,
+                batch.warnings.size() - previous);
     }
 
     private static boolean canceled(Throwable e) {
@@ -90,11 +117,10 @@ public final class Exporter {
                 || e.getClass().getName().equals("com.intellij.openapi.progress.ProcessCanceledException");
     }
 
-    private void read(Path file, String source, String group, Path folder, Set<Kind> kinds,
-                      String filter, Consumer<String> progress) throws IOException {
+    static UnrealPackage open(Path file) throws IOException {
         long length = Files.size(file);
         check(length >= 56 && length <= Integer.MAX_VALUE, "Invalid package length");
-        try (var io = new RandomAccessFile(file.toFile(), true, UnrealPackage.getDefaultCharset()) {
+        var io = new RandomAccessFile(file.toFile(), true, UnrealPackage.getDefaultCharset()) {
             @Override public String readLine() {
                 int n = readCompactInt();
                 check(n >= -8192 && n <= 16384, "Invalid name length");
@@ -104,14 +130,25 @@ public final class Exporter {
                 return new String(bytes, 0, bytes.length - (n < 0 ? 2 : 1),
                         n < 0 ? StandardCharsets.UTF_16LE : getCharset());
             }
-        }; var effects = new Effects(folder, group)) {
+        };
+        try {
             check(io.readInt() == UnrealPackage.UNREAL_PACKAGE_MAGIC, "Unsupported package");
             for (int at : new int[]{12, 20, 28, 52}) {
                 io.setPosition(at);
                 int count = io.readInt();
                 check(count >= 0 && count <= Math.min(length / 4, 1000000), "Invalid table size");
             }
-            var pkg = new UnrealPackage(io);
+            return new UnrealPackage(io);
+        } catch (RuntimeException e) {
+            io.close();
+            throw e;
+        }
+    }
+
+    private void read(Path file, String source, String group, Path folder, Set<Kind> kinds,
+                      String filter, Consumer<String> progress) throws IOException {
+        long length = Files.size(file);
+        try (var pkg = open(file); var effects = new Effects(folder, group)) {
             packages.add(Map.of("source", source, "version", pkg.getVersion(), "license", pkg.getLicense(),
                     "objects", pkg.getExportTable().size()));
             for (var entry : pkg.getExportTable()) {
@@ -119,9 +156,20 @@ public final class Exporter {
                 try {
                     String type = entry.getFullClassName();
                     Kind kind = classify(type);
+                    if (kind == Kind.MATERIAL || kind == Kind.TEXTURE) {
+                        if (kinds.contains(Kind.MATERIAL) || kinds.contains(Kind.TEXTURE)) {
+                            name = entry.getObjectFullName();
+                            progress.accept(name);
+                            check((long) entry.getOffset() + entry.getSize() <= length, "Object exceeds file size");
+                            String stem = group + "/" + kind.name().toLowerCase(Locale.ROOT) + "/"
+                                    + entry.getIndex() + "-" + safe(entry.getObjectName().getName());
+                            materials.collect(file, source, entry, kind, stem);
+                        }
+                        continue;
+                    }
                     if (kind == null || !kinds.contains(kind)) continue;
                     name = entry.getObjectFullName();
-                    if (!name.toLowerCase(Locale.ROOT).contains(filter)) continue;
+                    if (!matches(name, filter)) continue;
                     progress.accept(name);
                     check((long) entry.getOffset() + entry.getSize() <= length, "Object exceeds file size");
                     if (kind == Kind.EFFECT) {
@@ -179,18 +227,13 @@ public final class Exporter {
         Reader r = new Reader(entry);
         var tags = Tags.read(r);
         switch (kind) {
-            case TEXTURE -> {
-                if (!ImageIO.write(Textures.read(r, tags), "png", target.toFile()))
-                    throw new IOException("PNG encoder unavailable");
-            }
-            case EFFECT, MATERIAL -> Files.writeString(target, JSON.toJson(Map.of(
-                    "name", entry.getObjectFullName(), "class", entry.getFullClassName(),
-                    "properties", tags, "nativeBytes", r.buf.remaining())));
+            case TEXTURE, EFFECT, MATERIAL -> throw new IllegalArgumentException("Unexpected export " + kind);
             case STATIC, SKIN, ANIMATION -> {
                 var glb = new Glb(entry.getObjectFullName());
                 if (kind == Kind.ANIMATION) Animations.read(r, glb);
                 else Meshes.read(r, glb, kind == Kind.SKIN, tags);
                 glb.write(target);
+                if (kind == Kind.STATIC) materials.includeSlots(tags);
                 skippedKeys += glb.skippedKeys;
                 invalidUv += glb.invalidUv;
                 if (glb.skippedKeys > 0) warnings.add(entry.getObjectFullName()
@@ -207,9 +250,16 @@ public final class Exporter {
     }
 
     public static void main(String[] args) throws IOException {
-        if (args.length < 2) throw new IllegalArgumentException("Usage: Exporter input output [filter]");
-        var result = run(Path.of(args[0]), Path.of(args[1]), EnumSet.allOf(Kind.class),
-                args.length > 2 ? args[2] : "", s -> {});
+        if (args.length < 2 || args.length > 4)
+            throw new IllegalArgumentException("Usage: Exporter input output [filter] [--format=ktx2|both|png]");
+        String filter = "";
+        Format format = Format.KTX2;
+        for (int i = 2; i < args.length; i++) {
+            if (args[i].startsWith("--format=")) format = Format.valueOf(args[i].substring(9).toUpperCase(Locale.ROOT));
+            else if (args[i].startsWith("--") || !filter.isEmpty()) throw new IllegalArgumentException(args[i]);
+            else filter = args[i];
+        }
+        var result = run(Path.of(args[0]), Path.of(args[1]), EnumSet.allOf(Kind.class), filter, format, s -> {});
         System.out.println(result);
         if (result.errors > 0 || result.exported == 0) System.exit(1);
     }

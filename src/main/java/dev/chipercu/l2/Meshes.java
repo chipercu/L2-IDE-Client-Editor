@@ -54,7 +54,8 @@ final class Meshes {
             } else r.skip(pairs * 8);
             r.skip(8);
         }
-        m.emit(glb, sections, indices(r), Map.of("properties", tags, "invalidUv", glb.invalidUv));
+        m.emit(glb, sections, indices(r), Map.of("properties", tags, "invalidUv", glb.invalidUv,
+                "materialIds", Materials.slots(tags)));
     }
 
     private void vertex(Reader r, int i) {

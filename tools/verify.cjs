@@ -2,14 +2,72 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+const {zstdDecompressSync} = require('node:zlib');
 const validator = require('../.local/check/node_modules/gltf-validator');
+
+function checkKtx(data, levels, srgb) {
+    assert.equal(data.subarray(0, 12).toString('hex'), 'ab4b5458203230bb0d0a1a0a');
+    assert.equal(data.readUInt32LE(12), srgb ? 43 : 37);
+    assert.equal(data.readUInt32LE(20), levels[0].width);
+    assert.equal(data.readUInt32LE(24), levels[0].height);
+    assert.equal(data.readUInt32LE(40), levels.length);
+    assert.equal(data.readUInt32LE(44), 2);
+    let end = data.length;
+    for (const [i, mip] of levels.entries()) {
+        const pos = 80 + 24*i;
+        const start = Number(data.readBigUInt64LE(pos));
+        const length = Number(data.readBigUInt64LE(pos+8));
+        const bytes = Number(data.readBigUInt64LE(pos+16));
+        assert.equal(start + length, end);
+        assert.equal(bytes, mip.width * mip.height * 4);
+        assert.equal(zstdDecompressSync(data.subarray(start, end), {maxOutputLength: bytes}).length, bytes);
+        end = start;
+    }
+}
+
+function checkGraph(root, report, totals) {
+    const graph = JSON.parse(fs.readFileSync(path.join(root, report.materialGraph)));
+    assert.equal(graph.schema, 'l2-material-ir');
+    assert.equal(graph.schemaVersion, 1);
+    const nodes = new Map(graph.nodes.map(n => [n.id, n]));
+    assert.equal(nodes.size, graph.nodes.length);
+    const assets = new Map(report.assets.map(a => [a.path, a]));
+    totals.links = totals.ktx2 = totals.mipLevels = 0;
+    for (const n of graph.nodes) {
+        assert.equal(assets.get(n.path).name, n.name);
+        assert.equal(n.id, n.name.toLowerCase());
+        for (const {input, status} of n.inputs) {
+            if (status === 'resolved') {
+                assert.ok(nodes.has(input.target), input.target);
+                totals.links++;
+            } else assert.ok(['null', 'excluded', 'ambiguous', 'missing', 'failed'].includes(status));
+        }
+        if (n.kind !== 'TEXTURE') continue;
+        for (const [space, relative] of Object.entries(n.texture.variants)) {
+            const file = path.resolve(root, relative);
+            assert.ok(file.startsWith(path.resolve(root) + path.sep));
+            const data = fs.readFileSync(file);
+            if (space === 'png') {
+                assert.equal(data.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+                assert.equal(data.readUInt32BE(16), n.texture.levels[0].width);
+                assert.equal(data.readUInt32BE(20), n.texture.levels[0].height);
+            } else {
+                assert.ok(space === 'srgb' || space === 'linear');
+                checkKtx(data, n.texture.levels, space === 'srgb');
+                totals.ktx2++;
+                totals.mipLevels += n.texture.levels.length;
+            }
+        }
+    }
+}
 
 async function verify(root) {
     const report = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
-    assert.equal(report.version, 1);
+    assert.ok([1, 2].includes(report.version));
     assert.equal(report.meshAxes, 'X,Z,Y');
     assert.ok(report.assets.length);
     const totals = {packages: report.packages.length, clips: 0, skippedKeys: 0, invalidUv: 0};
+    if (report.materialGraph) checkGraph(root, report, totals);
     let handle, current;
     try {
         for (const item of report.assets) {
@@ -27,6 +85,7 @@ async function verify(root) {
                 assert.equal(JSON.parse(data).name, item.name);
                 continue;
             }
+            if (item.kind === 'TEXTURE' && report.materialGraph) continue;
             const data = fs.readFileSync(file);
             if (item.kind === 'TEXTURE') {
                 assert.equal(data.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');

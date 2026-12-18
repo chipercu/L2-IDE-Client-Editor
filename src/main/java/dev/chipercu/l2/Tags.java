@@ -4,7 +4,7 @@ import java.util.*;
 import static dev.chipercu.l2.Reader.check;
 
 final class Tags {
-    record Property(String name, int type, String struct, int index, Object value) {}
+    record Property(String name, int type, String struct, int index, Object value, Integer objectRef) {}
 
     static List<Property> read(Reader r) {
         return read(r, 0);
@@ -31,8 +31,14 @@ final class Tags {
             };
             boolean flag = tag >= 128;
             int slot = flag && type != 3 ? arrayIndex(r) : 0;
+            int start = r.buf.position();
             Object value = type == 3 ? flag : decode(r, key, type, struct, size, depth);
-            properties.add(new Property(key, type, struct, slot, value));
+            Integer ref = null;
+            if ((type == 5 || type == 8) && value instanceof String) {
+                r.buf.position(start);
+                ref = r.index();
+            }
+            properties.add(new Property(key, type, struct, slot, value, ref));
         }
     }
 
